@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
-import JoplinServer, { loadServerCatalog } from './JoplinServer.mjs';
+import JoplinServer, { createJoplinServer, loadServerCatalog } from './JoplinServer.mjs';
 
 const originalFetch = globalThis.fetch;
 const originalBrowser = globalThis.browser;
@@ -265,5 +265,120 @@ describe('Direct Joplin Server clipping', () => {
 		encrypted = true;
 		assert.match((await handler(command)).error, /encrypted/);
 		assert.equal(uploads.length, 3);
+	});
+
+	test('automatically signs in again with saved credentials when session expires', async () => {
+		let stored = {
+			serverConnection: {
+				baseUrl: 'https://example.org',
+				sessionId: 'expired-session',
+				email: 'user@example.org',
+				password: 'saved-password',
+			},
+		};
+		const storage = {
+			get: async () => stored,
+			set: async value => { stored = { ...stored, ...value }; },
+		};
+		let signInCount = 0;
+		let currentSession = 'fresh-session';
+		globalThis.fetch = async (url, options) => {
+			if (url.endsWith('/api/sessions')) {
+				signInCount++;
+				assert.deepEqual(JSON.parse(options.body), { email: 'user@example.org', password: 'saved-password' });
+				return new Response(JSON.stringify({ id: currentSession }));
+			}
+			if (options.headers['X-API-AUTH'] !== currentSession) {
+				return new Response(JSON.stringify({ error: 'Session expired' }), { status: 403 });
+			}
+			if (options.method === 'PUT') {
+				assert.ok((await options.body.get('file').text()).startsWith(`Title\n\nBody\n\nid: ${folderId}\n`));
+				return new Response('{}');
+			}
+			return new Response(JSON.stringify({ items: [], has_more: false }));
+		};
+
+		const server = createJoplinServer(stored.serverConnection, storage);
+		const [first, second] = await Promise.all([server.items(), server.items()]);
+		assert.deepEqual(first, []);
+		assert.deepEqual(second, []);
+		assert.equal(signInCount, 1);
+		assert.equal(server.sessionId, 'fresh-session');
+		assert.equal(stored.serverConnection.sessionId, 'fresh-session');
+
+		// Simulate another expiry on a PUT with FormData
+		currentSession = 'second-fresh-session';
+		const result = await server.saveItem(1, { id: folderId, title: 'Title' }, 'Body');
+		assert.equal(result.id, folderId);
+		assert.equal(signInCount, 2);
+		assert.equal(stored.serverConnection.sessionId, 'second-fresh-session');
+	});
+
+	test('does not loop when signIn fails or retry still returns 403', async () => {
+		let signInCount = 0;
+		globalThis.fetch = async (url) => {
+			if (url.endsWith('/api/sessions')) {
+				signInCount++;
+				return new Response(JSON.stringify({ error: 'Invalid credentials' }), { status: 403 });
+			}
+			return new Response(JSON.stringify({ error: 'Session expired' }), { status: 403 });
+		};
+		const server = new JoplinServer('https://example.org', 'expired', { email: 'user@example.org', password: 'wrong' });
+		await assert.rejects(server.items(), /Invalid credentials/);
+		assert.equal(signInCount, 1);
+
+		signInCount = 0;
+		globalThis.fetch = async (url) => {
+			if (url.endsWith('/api/sessions')) {
+				signInCount++;
+				return new Response(JSON.stringify({ id: 'new-session' }));
+			}
+			return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 });
+		};
+		await assert.rejects(server.items(), /Forbidden/);
+		assert.equal(signInCount, 1);
+	});
+
+	test('background upload re-authenticates automatically on expired session', async () => {
+		let handler;
+		let stored = {
+			serverConnection: {
+				baseUrl: 'https://example.org',
+				sessionId: 'expired-session',
+				email: 'user@example.org',
+				password: 'saved-password',
+			},
+		};
+		globalThis.browser = {
+			runtime: { onInstalled: { addListener() {} }, onMessage: { addListener(listener) { handler = listener; } } },
+			commands: { onCommand: { addListener() {} } },
+			storage: {
+				local: {
+					get: async () => stored,
+					set: async value => { stored = { ...stored, ...value }; },
+				},
+			},
+		};
+		await import('../service_worker.mjs?relogin');
+		let signIns = 0;
+		globalThis.fetch = async (url, options) => {
+			if (url.endsWith('/api/sessions')) {
+				signIns++;
+				return new Response(JSON.stringify({ id: 'new-bg-session' }));
+			}
+			if (options.headers['X-API-AUTH'] !== 'new-bg-session') {
+				return new Response(JSON.stringify({ error: 'Session expired' }), { status: 401 });
+			}
+			if (url.includes('/children?')) return new Response(JSON.stringify({ items: [{ name: `${folderId}.md` }], has_more: false }));
+			if (options.method === 'PUT') return new Response('{}');
+			return new Response(`Notebook\n\nid: ${folderId}\nencryption_applied: 0\ntype_: 2`);
+		};
+		const response = await handler({
+			name: 'uploadServerClip',
+			clip: { content: { title: 'Page', parent_id: folderId }, markupLanguage: 1, body: 'Hello', resources: [] },
+		});
+		assert.match(response.id, /^[a-f0-9]{32}$/);
+		assert.equal(signIns, 1);
+		assert.equal(stored.serverConnection.sessionId, 'new-bg-session');
 	});
 });

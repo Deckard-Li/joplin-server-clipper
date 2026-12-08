@@ -15,20 +15,61 @@ export async function loadServerCatalog(server, storage, refresh = false) {
 	return catalog;
 }
 
+export function createJoplinServer(connection, storage, onSessionChange = null) {
+	return new JoplinServer(connection.baseUrl, connection.sessionId, {
+		email: connection.email,
+		password: connection.password,
+		onSessionChange: async (sessionId) => {
+			if (onSessionChange) await onSessionChange(sessionId);
+			if (!storage) return;
+			try {
+				const { serverConnection } = await storage.get('serverConnection');
+				if (serverConnection && serverConnection.baseUrl === connection.baseUrl) {
+					await storage.set({ serverConnection: { ...serverConnection, sessionId } });
+				}
+			} catch {}
+		},
+	});
+}
+
 export default class JoplinServer {
-	constructor(baseUrl, sessionId = '') {
+	constructor(baseUrl, sessionId = '', credentials = null) {
 		const url = new URL(baseUrl);
 		if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Enter an HTTP or HTTPS server URL without credentials, query, or fragment.');
 		this.baseUrl = url.href.replace(/\/$/, '');
 		this.sessionId = sessionId;
+		this.email = credentials?.email || '';
+		this.password = credentials?.password || '';
+		this.onSessionChange = credentials?.onSessionChange || null;
+		this.refreshPromise_ = null;
 	}
 
-	async request(path, options = {}, asText = false) {
+	async refreshSession() {
+		if (!this.email || !this.password) throw new Error('Session expired');
+		if (!this.refreshPromise_) {
+			this.refreshPromise_ = (async () => {
+				await this.signIn(this.email, this.password);
+				if (this.onSessionChange) await this.onSessionChange(this.sessionId);
+			})().finally(() => {
+				this.refreshPromise_ = null;
+			});
+		}
+		return this.refreshPromise_;
+	}
+
+	async request(path, options = {}, asText = false, allowRetry = true) {
+		if (path !== 'sessions' && !this.sessionId && this.email && this.password) {
+			await this.refreshSession();
+		}
 		const response = await fetch(`${this.baseUrl}/api/${path}`, {
 			...options,
 			redirect: 'error',
 			headers: { ...options.headers, 'X-API-AUTH': this.sessionId },
 		});
+		if ((response.status === 401 || response.status === 403) && allowRetry && path !== 'sessions' && this.email && this.password) {
+			await this.refreshSession();
+			return this.request(path, options, asText, false);
+		}
 		if (!response.ok) {
 			let message = `Joplin Server returned HTTP ${response.status}`;
 			try {
@@ -49,6 +90,8 @@ export default class JoplinServer {
 			body: JSON.stringify({ email, password }),
 		});
 		this.sessionId = session.id;
+		this.email = email;
+		this.password = password;
 	}
 
 	async items() {

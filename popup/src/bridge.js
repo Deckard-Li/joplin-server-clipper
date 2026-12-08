@@ -2,7 +2,7 @@
 
 import getActiveTabs from '../../util/getActiveTabs.mjs';
 import joplinEnv from '../../util/joplinEnv.mjs';
-import JoplinServer, { loadServerCatalog } from '../../util/JoplinServer.mjs';
+import JoplinServer, { createJoplinServer, loadServerCatalog } from '../../util/JoplinServer.mjs';
 import prepareServerClip from './prepareServerClip';
 const { randomClipperPort } = require('./randomClipperPort');
 
@@ -132,12 +132,20 @@ class Bridge {
 		return !!this.serverConnection_;
 	}
 
+	createServer() {
+		return createJoplinServer(this.serverConnection_, this.browser().storage.local, (sessionId) => {
+			if (this.serverConnection_) {
+				this.serverConnection_ = { ...this.serverConnection_, sessionId };
+			}
+		});
+	}
+
 	async connectToServer(baseUrl, email, password) {
 		const server = new JoplinServer(baseUrl);
 		await server.signIn(email, password);
 		const previousConnection = this.serverConnection_;
 		const previousAuthStatus = this.store_.getState().authStatus;
-		this.serverConnection_ = { baseUrl: server.baseUrl, sessionId: server.sessionId };
+		this.serverConnection_ = { baseUrl: server.baseUrl, sessionId: server.sessionId, email, password };
 		try {
 			await this.loadServerConnection(true);
 			await this.storageSet({ serverConnection: this.serverConnection_, selectedFolderId: this.store_.getState().selectedFolderId });
@@ -157,7 +165,7 @@ class Bridge {
 
 	async loadServerConnection(refresh = false) {
 		this.dispatch({ type: 'AUTH_STATE_SET', value: 'starting' });
-		const server = new JoplinServer(this.serverConnection_.baseUrl, this.serverConnection_.sessionId);
+		const server = this.createServer();
 		const { folders, tags } = await loadServerCatalog(server, this.browser().storage.local, refresh);
 		const restoredState = await this.storageGet(['selectedFolderId']);
 		const selectedFolderId = folders.some(folder => folder.id === restoredState.selectedFolderId) ? restoredState.selectedFolderId : folders[0]?.id || null;
@@ -174,7 +182,7 @@ class Bridge {
 	}
 
 	async createServerNotebook(title) {
-		const server = new JoplinServer(this.serverConnection_.baseUrl, this.serverConnection_.sessionId);
+		const server = this.createServer();
 		await server.notebooksAndTags();
 		const folder = await server.saveItem(2, { title, parent_id: '' });
 		await this.storageSet({ selectedFolderId: folder.id });

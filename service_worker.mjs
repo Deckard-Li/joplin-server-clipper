@@ -1,6 +1,6 @@
 import joplinEnv from './util/joplinEnv.mjs';
 import getActiveTabs from './util/getActiveTabs.mjs';
-import JoplinServer from './util/JoplinServer.mjs';
+import { createJoplinServer } from './util/JoplinServer.mjs';
 
 let browser_ = null;
 if (typeof browser !== 'undefined') {
@@ -36,7 +36,7 @@ browser_.runtime.onMessage.addListener(async (command) => {
 		try {
 			const { serverConnection } = await browser_.storage.local.get('serverConnection');
 			if (!serverConnection) throw new Error('Sign in to Joplin Server before clipping.');
-			const server = new JoplinServer(serverConnection.baseUrl, serverConnection.sessionId);
+			const server = createJoplinServer(serverConnection, browser_.storage.local);
 			const { folders, tags } = await server.notebooksAndTags();
 			const { content, markupLanguage, resources } = command.clip;
 			if (!folders.some(folder => folder.id === content.parent_id)) throw new Error('Select an available, unencrypted notebook before clipping.');
@@ -87,7 +87,7 @@ browser_.runtime.onMessage.addListener(async (command) => {
 			try {
 				const { serverConnection } = await browser_.storage.local.get('serverConnection');
 				if (!serverConnection) throw new Error('Sign in to Joplin Server before clipping.');
-				const server = new JoplinServer(serverConnection.baseUrl, serverConnection.sessionId);
+				const server = createJoplinServer(serverConnection, browser_.storage.local);
 				const { folders, tags } = await server.notebooksAndTags();
 				if (!folders.some(folder => folder.id === content.parent_id)) throw new Error('Select an available, unencrypted notebook before clipping.');
 				const bitmap = await createImageBitmap(await (await fetch(imageDataUrl)).blob());

@@ -211,7 +211,11 @@ class AppComponent extends Component {
 		}
 		if (bridge().isServerConnection()) {
 			const { serverConnection } = await bridge().storageGet(['serverConnection']);
-			this.setState({ connectionMode: 'server', serverUrl: serverConnection?.baseUrl || '' });
+			this.setState({
+				connectionMode: 'server',
+				serverUrl: serverConnection?.baseUrl || '',
+				serverEmail: serverConnection?.email || '',
+			});
 		}
 
 		try {
